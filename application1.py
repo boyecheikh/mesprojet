@@ -4,13 +4,23 @@ Les produits sont enregistrés dans le fichier « produits.db », placé à côt
 de ce script : ils sont conservés quand on ferme l'application.
 """
 
+import csv
 import os
 import sqlite3
 import tkinter as tk
-from tkinter import ttk, messagebox
+import unicodedata
+from datetime import date
+from tkinter import ttk, messagebox, filedialog
 
 DOSSIER = os.path.dirname(os.path.abspath(__file__))
 CHEMIN_BASE = os.path.join(DOSSIER, "produits.db")
+SEUIL_PAR_DEFAUT = 5  # un produit est « en stock bas » à cette quantité ou moins
+
+
+def cle_tri(texte):
+    """Clé de tri et de recherche sans majuscules ni accents (« Écran » ~ « ecran »)."""
+    decompose = unicodedata.normalize("NFD", texte.casefold())
+    return "".join(c for c in decompose if not unicodedata.combining(c))
 
 
 # --------- BASE DE DONNÉES ---------
@@ -20,18 +30,27 @@ class BaseProduits:
     def __init__(self, chemin=CHEMIN_BASE):
         self.conn = sqlite3.connect(chemin)
         self.conn.row_factory = sqlite3.Row
-        self.conn.execute(
-            """
-            CREATE TABLE IF NOT EXISTS produits (
-                id       INTEGER PRIMARY KEY AUTOINCREMENT,
-                nom      TEXT    NOT NULL UNIQUE COLLATE NOCASE,
-                prix     REAL    NOT NULL CHECK (prix >= 0),
-                quantite INTEGER NOT NULL DEFAULT 0 CHECK (quantite >= 0)
+        with self.conn:
+            self.conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS produits (
+                    id       INTEGER PRIMARY KEY AUTOINCREMENT,
+                    nom      TEXT    NOT NULL UNIQUE COLLATE NOCASE,
+                    prix     REAL    NOT NULL CHECK (prix >= 0),
+                    quantite INTEGER NOT NULL DEFAULT 0 CHECK (quantite >= 0)
+                )
+                """
             )
-            """
-        )
-        self.conn.commit()
+            self.conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS parametres (
+                    cle    TEXT PRIMARY KEY,
+                    valeur TEXT NOT NULL
+                )
+                """
+            )
 
+    # ----- Produits -----
     def ajouter(self, nom, prix, quantite):
         with self.conn:
             cur = self.conn.execute(
@@ -56,19 +75,49 @@ class BaseProduits:
             "SELECT * FROM produits WHERE id = ?", (id_produit,)
         ).fetchone()
 
-    def lister(self, recherche=""):
-        """Liste les produits triés par nom, filtrés par une partie du nom.
+    def lister(self, recherche="", stock_bas_seulement=False):
+        """Liste les produits triés par nom.
 
-        Le filtre se fait en Python pour ignorer les majuscules, y compris
-        sur les lettres accentuées (« écran » trouve « ÉCRAN »).
+        - recherche : ne garde que les noms qui contiennent ce texte. Le filtre
+          se fait en Python pour ignorer les majuscules et les accents
+          (« ecran » trouve « Écran »).
+        - stock_bas_seulement : ne garde que les produits en stock bas.
         """
         produits = self.conn.execute("SELECT * FROM produits").fetchall()
-        texte = recherche.strip().casefold()
-        trouves = [p for p in produits if texte in p["nom"].casefold()]
-        return sorted(trouves, key=lambda p: p["nom"].casefold())
+        texte = cle_tri(recherche.strip())
+        trouves = [p for p in produits if texte in cle_tri(p["nom"])]
+        if stock_bas_seulement:
+            seuil = self.lire_seuil()
+            trouves = [p for p in trouves if p["quantite"] <= seuil]
+        return sorted(trouves, key=lambda p: cle_tri(p["nom"]))
 
     def compter(self):
         return self.conn.execute("SELECT COUNT(*) FROM produits").fetchone()[0]
+
+    def valeur_stock(self):
+        """Valeur totale du stock : somme de prix × quantité."""
+        return self.conn.execute(
+            "SELECT COALESCE(SUM(prix * quantite), 0) FROM produits"
+        ).fetchone()[0]
+
+    def produits_stock_bas(self):
+        return self.lister(stock_bas_seulement=True)
+
+    # ----- Paramètres -----
+    def lire_seuil(self):
+        ligne = self.conn.execute(
+            "SELECT valeur FROM parametres WHERE cle = 'seuil_stock_bas'"
+        ).fetchone()
+        return int(ligne["valeur"]) if ligne else SEUIL_PAR_DEFAUT
+
+    def ecrire_seuil(self, seuil):
+        if seuil < 0:
+            raise ValueError("Le seuil ne peut pas être négatif.")
+        with self.conn:
+            self.conn.execute(
+                "INSERT OR REPLACE INTO parametres (cle, valeur) VALUES ('seuil_stock_bas', ?)",
+                (str(int(seuil)),),
+            )
 
     def fermer(self):
         self.conn.close()
@@ -119,91 +168,245 @@ def formater_nombre(valeur):
     return str(int(valeur)) if valeur == int(valeur) else str(valeur)
 
 
-# --------- APPLICATION ---------
-COULEUR_FOND = "#0b3152"
-COULEUR_CARTE = "#f0f8ff"
+def statut_stock(quantite, seuil):
+    """« Rupture » à 0, « Stock bas » jusqu'au seuil compris, sinon « OK »."""
+    if quantite == 0:
+        return "Rupture"
+    if quantite <= seuil:
+        return "Stock bas"
+    return "OK"
+
+
+def nombre_pour_excel(valeur):
+    """Nombre sans séparateur de milliers, avec une virgule décimale."""
+    if valeur == int(valeur):
+        return str(int(valeur))
+    return f"{valeur:.2f}".replace(".", ",")
+
+
+def exporter_csv(chemin, produits, seuil):
+    """Écrit les produits dans un fichier CSV lisible par Excel.
+
+    Séparateur « ; » et encodage UTF-8 avec BOM : Excel en français ouvre
+    le fichier directement, avec les accents et une colonne par valeur.
+    """
+    with open(chemin, "w", newline="", encoding="utf-8-sig") as fichier:
+        ecrivain = csv.writer(fichier, delimiter=";")
+        ecrivain.writerow(["Nom", "Prix (FCFA)", "Quantité",
+                           "Valeur du stock (FCFA)", "Statut"])
+        for p in produits:
+            ecrivain.writerow([
+                p["nom"],
+                nombre_pour_excel(p["prix"]),
+                p["quantite"],
+                nombre_pour_excel(p["prix"] * p["quantite"]),
+                statut_stock(p["quantite"], seuil),
+            ])
+    return len(produits)
+
+
+# --------- INTERFACE ---------
+COULEURS = {
+    "fond": "#f4f6fb",
+    "barre": "#1e293b",
+    "barre_survol": "#334155",
+    "barre_texte": "#cbd5e1",
+    "accent": "#2563eb",
+    "accent_fonce": "#1d4ed8",
+    "carte": "#ffffff",
+    "texte": "#1f2937",
+    "secondaire": "#6b7280",
+    "bordure": "#e5e7eb",
+    "danger": "#dc2626",
+    "danger_fonce": "#b91c1c",
+    "succes": "#16a34a",
+    "ligne_bas": "#fef3c7",      # fond jaune clair : stock bas
+    "ligne_rupture": "#fee2e2",  # fond rouge clair : rupture
+}
+POLICE = "Helvetica"
+
+
+def configurer_style(root):
+    c = COULEURS
+    style = ttk.Style(root)
+    if "clam" in style.theme_names():
+        style.theme_use("clam")
+
+    style.configure(".", font=(POLICE, 11), background=c["fond"], foreground=c["texte"])
+    style.configure("TFrame", background=c["fond"])
+    style.configure("Carte.TFrame", background=c["carte"], relief="solid",
+                    borderwidth=1, bordercolor=c["bordure"])
+    style.configure("CarteInterne.TFrame", background=c["carte"])
+    style.configure("TLabel", background=c["fond"], foreground=c["texte"])
+    style.configure("Carte.TLabel", background=c["carte"])
+    style.configure("Titre.TLabel", font=(POLICE, 20, "bold"))
+    style.configure("SousTitre.TLabel", foreground=c["secondaire"])
+    style.configure("CarteTitre.TLabel", background=c["carte"], foreground=c["secondaire"])
+    style.configure("CarteValeur.TLabel", background=c["carte"], font=(POLICE, 22, "bold"))
+    style.configure("CarteAlerte.TLabel", background=c["carte"], foreground=c["danger"],
+                    font=(POLICE, 22, "bold"))
+    style.configure("CarteGras.TLabel", background=c["carte"], font=(POLICE, 13, "bold"))
+    style.configure("CarteSucces.TLabel", background=c["carte"], foreground=c["succes"])
+    style.configure("CarteDanger.TLabel", background=c["carte"], foreground=c["danger"])
+    style.configure("CarteForm.TLabel", background=c["carte"], font=(POLICE, 12))
+    style.configure("TCheckbutton", background=c["fond"])
+
+    style.configure("TButton", padding=(14, 7))
+    style.configure("Accent.TButton", background=c["accent"], foreground="white",
+                    bordercolor=c["accent"])
+    style.map("Accent.TButton", background=[("active", c["accent_fonce"])])
+    style.configure("Danger.TButton", background=c["danger"], foreground="white",
+                    bordercolor=c["danger"])
+    style.map("Danger.TButton", background=[("active", c["danger_fonce"])])
+
+    style.configure("Treeview", rowheight=30, background=c["carte"],
+                    fieldbackground=c["carte"])
+    style.configure("Treeview.Heading", font=(POLICE, 11, "bold"),
+                    background=c["bordure"], relief="flat")
+    style.map("Treeview", background=[("selected", c["accent"])],
+              foreground=[("selected", "white")])
 
 
 class Application:
+    PAGES = [
+        ("accueil", "Tableau de bord"),
+        ("ajouter", "Ajouter un produit"),
+        ("produits", "Liste des produits"),
+    ]
+
     def __init__(self, root, base):
         self.root = root
         self.base = base
+        c = COULEURS
 
         root.title("Application de Gestion de Produits")
-        root.geometry("800x600")
-        root.minsize(700, 500)
-        root.config(bg=COULEUR_FOND)
+        root.geometry("1000x640")
+        root.minsize(880, 560)
+        root.config(bg=c["fond"])
+        configurer_style(root)
 
-        style = ttk.Style(root)
-        if "clam" in style.theme_names():
-            style.theme_use("clam")
-        style.configure("Treeview", rowheight=26, font=("Helvetica", 11))
-        style.configure("Treeview.Heading", font=("Helvetica", 11, "bold"))
+        # Barre latérale de navigation
+        barre = tk.Frame(root, bg=c["barre"], width=220)
+        barre.pack(side=tk.LEFT, fill=tk.Y)
+        barre.pack_propagate(False)
+        tk.Label(barre, text="Gestion\nde produits", bg=c["barre"], fg="white",
+                 font=(POLICE, 16, "bold"), justify="left").pack(anchor="w", padx=20, pady=(24, 28))
 
-        # Menu
-        menu = tk.Frame(root, bg="lightblue")
-        menu.pack(side=tk.TOP, fill=tk.X)
-        boutons = [
-            ("Accueil", "blue", self.afficher_accueil),
-            ("Ajouter Produit", "green", lambda: self.afficher_formulaire()),
-            ("Liste des Produits", "purple", self.afficher_produits),
-        ]
-        for texte, couleur, commande in boutons:
-            tk.Button(menu, text=texte, bg=couleur, fg="white", width=20,
-                      command=commande).pack(side=tk.LEFT)
+        self.boutons_nav = {}
+        actions = {
+            "accueil": self.afficher_accueil,
+            "ajouter": lambda: self.afficher_formulaire(),
+            "produits": lambda: self.afficher_produits(),
+        }
+        for cle, texte in self.PAGES:
+            bouton = tk.Button(barre, text=texte, anchor="w", relief="flat", bd=0,
+                               highlightthickness=0, padx=20, pady=10,
+                               font=(POLICE, 12), cursor="hand2",
+                               bg=c["barre"], fg=c["barre_texte"],
+                               activebackground=c["barre_survol"], activeforeground="white",
+                               command=actions[cle])
+            bouton.pack(fill=tk.X)
+            self.boutons_nav[cle] = bouton
 
-        # Footer
-        tk.Label(root, text="© 2025 - Application de Gestion - Mbaye",
-                 bg="lightgray", fg="black").pack(side=tk.BOTTOM, fill=tk.X)
+        tk.Label(barre, text="© 2025 - Application de Gestion - Mbaye", bg=c["barre"],
+                 fg="#94a3b8", font=(POLICE, 9), wraplength=190,
+                 justify="left").pack(side=tk.BOTTOM, anchor="w", padx=20, pady=16)
 
         # Zone de contenu
-        self.contenu = tk.Frame(root, bg=COULEUR_FOND)
-        self.contenu.pack(expand=True, fill=tk.BOTH)
+        self.contenu = ttk.Frame(root, padding=(28, 24))
+        self.contenu.pack(side=tk.LEFT, expand=True, fill=tk.BOTH)
 
         self.afficher_accueil()
 
-    def effacer_contenu(self):
+    # ----- Outils d'affichage -----
+    def ouvrir_page(self, cle, titre, sous_titre=""):
+        """Vide la zone de contenu, marque la page active et pose le titre."""
         for widget in self.contenu.winfo_children():
             widget.destroy()
+        for nom, bouton in self.boutons_nav.items():
+            actif = nom == cle
+            bouton.config(bg=COULEURS["accent"] if actif else COULEURS["barre"],
+                          fg="white" if actif else COULEURS["barre_texte"])
+        entete = ttk.Frame(self.contenu)
+        entete.pack(fill=tk.X, pady=(0, 18))
+        ttk.Label(entete, text=titre, style="Titre.TLabel").pack(anchor="w")
+        if sous_titre:
+            ttk.Label(entete, text=sous_titre, style="SousTitre.TLabel").pack(anchor="w", pady=(4, 0))
+        return entete
 
-    # ----- Accueil -----
+    # ----- Tableau de bord -----
     def afficher_accueil(self):
-        self.effacer_contenu()
-        tk.Label(self.contenu, text="Bienvenue dans l'application de gestion !",
-                 font=("Helvetica", 20), bg="#1deb3f", fg="darkblue").pack(pady=20)
-        tk.Label(self.contenu, text="Notre Application de gestion de Commerce!",
-                 font=("Helvetica", 25), bg="#f3f027", fg="darkblue").pack(pady=20)
+        self.ouvrir_page("accueil", "Bienvenue dans l'application de gestion !",
+                         "Notre application de gestion de commerce.")
+
         nombre = self.base.compter()
-        if nombre == 0:
-            texte = "Aucun produit enregistré."
-        elif nombre == 1:
-            texte = "1 produit enregistré."
+        stock_bas = self.base.produits_stock_bas()
+        seuil = self.base.lire_seuil()
+
+        cartes = ttk.Frame(self.contenu)
+        cartes.pack(fill=tk.X)
+        infos = [
+            ("Produits", str(nombre), "CarteValeur.TLabel"),
+            ("Valeur du stock", f"{formater_prix(self.base.valeur_stock())} FCFA",
+             "CarteValeur.TLabel"),
+            (f"Stock bas (≤ {seuil})", str(len(stock_bas)),
+             "CarteAlerte.TLabel" if stock_bas else "CarteValeur.TLabel"),
+        ]
+        for colonne, (titre, valeur, style) in enumerate(infos):
+            carte = ttk.Frame(cartes, style="Carte.TFrame", padding=(18, 14))
+            carte.grid(row=0, column=colonne, sticky="nsew",
+                       padx=(0 if colonne == 0 else 12, 0))
+            cartes.columnconfigure(colonne, weight=1)
+            ttk.Label(carte, text=titre, style="CarteTitre.TLabel").pack(anchor="w")
+            ttk.Label(carte, text=valeur, style=style).pack(anchor="w", pady=(6, 0))
+
+        # Alertes de stock bas
+        bloc = ttk.Frame(self.contenu, style="Carte.TFrame", padding=(18, 14))
+        bloc.pack(fill=tk.X, pady=(18, 0))
+        if not nombre:
+            ttk.Label(bloc, text="Aucun produit enregistré. Commencez par en ajouter un.",
+                      style="Carte.TLabel").pack(anchor="w")
+            ttk.Button(bloc, text="Ajouter un produit", style="Accent.TButton",
+                       command=lambda: self.afficher_formulaire()).pack(anchor="w", pady=(10, 0))
+        elif not stock_bas:
+            ttk.Label(bloc, text="Aucune alerte : tous les produits ont un stock suffisant.",
+                      style="CarteSucces.TLabel").pack(anchor="w")
         else:
-            texte = f"{nombre} produits enregistrés."
-        tk.Label(self.contenu, text=texte, font=("Helvetica", 14),
-                 bg=COULEUR_FOND, fg="white").pack(pady=10)
+            ttk.Label(bloc, text="Produits à réapprovisionner",
+                      style="CarteGras.TLabel").pack(anchor="w", pady=(0, 8))
+            for p in stock_bas[:6]:
+                etat = statut_stock(p["quantite"], seuil)
+                ttk.Label(bloc, text=f"•  {p['nom']} : {p['quantite']} en stock ({etat.lower()})",
+                          style="CarteDanger.TLabel" if etat == "Rupture" else "Carte.TLabel"
+                          ).pack(anchor="w")
+            if len(stock_bas) > 6:
+                ttk.Label(bloc, text=f"… et {len(stock_bas) - 6} autre(s).",
+                          style="Carte.TLabel").pack(anchor="w")
+            ttk.Button(bloc, text="Voir les produits en stock bas", style="Accent.TButton",
+                       command=lambda: self.afficher_produits(stock_bas=True)
+                       ).pack(anchor="w", pady=(12, 0))
 
     # ----- Ajouter / modifier -----
     def afficher_formulaire(self, id_produit=None):
         """Formulaire d'ajout, ou de modification si id_produit est donné."""
-        self.effacer_contenu()
         produit = self.base.obtenir(id_produit) if id_produit else None
+        if produit:
+            self.ouvrir_page("produits", "Modifier un produit",
+                             f"Vous modifiez « {produit['nom']} ».")
+        else:
+            self.ouvrir_page("ajouter", "Ajouter un produit",
+                             "Le nom et le prix sont obligatoires. Sans quantité, le stock vaut 0.")
 
-        carte = tk.Frame(self.contenu, bg=COULEUR_CARTE, padx=30, pady=20)
-        carte.pack(pady=30)
-
-        titre = "Modifier un produit" if produit else "Ajouter un produit"
-        tk.Label(carte, text=titre, font=("Helvetica", 18),
-                 bg=COULEUR_CARTE).grid(row=0, column=0, columnspan=2, pady=(0, 15))
+        carte = ttk.Frame(self.contenu, style="Carte.TFrame", padding=(28, 22))
+        carte.pack(anchor="w")
 
         champs = {}
-        libelles = [("nom", "Nom :"), ("prix", "Prix (FCFA) :"),
-                    ("quantite", "Quantité en stock :")]
-        for ligne, (cle, libelle) in enumerate(libelles, start=1):
-            tk.Label(carte, text=libelle, bg=COULEUR_CARTE,
-                     font=("Helvetica", 12)).grid(row=ligne, column=0, sticky="e", padx=5, pady=5)
-            entree = tk.Entry(carte, width=30, font=("Helvetica", 12))
-            entree.grid(row=ligne, column=1, padx=5, pady=5)
+        libelles = [("nom", "Nom"), ("prix", "Prix (FCFA)"), ("quantite", "Quantité en stock")]
+        for ligne, (cle, libelle) in enumerate(libelles):
+            ttk.Label(carte, text=libelle, style="CarteForm.TLabel").grid(
+                row=ligne, column=0, sticky="w", padx=(0, 16), pady=8)
+            entree = ttk.Entry(carte, width=34, font=(POLICE, 12))
+            entree.grid(row=ligne, column=1, pady=8)
             champs[cle] = entree
 
         if produit:
@@ -242,65 +445,95 @@ class Application:
         for entree in champs.values():
             entree.bind("<Return>", enregistrer)
 
-        boutons = tk.Frame(carte, bg=COULEUR_CARTE)
-        boutons.grid(row=4, column=0, columnspan=2, pady=(15, 0))
-        tk.Button(boutons, text="Enregistrer" if produit else "Ajouter",
-                  bg="green", fg="white", width=12,
-                  command=enregistrer).pack(side=tk.LEFT, padx=5)
+        boutons = ttk.Frame(carte, style="CarteInterne.TFrame")
+        boutons.grid(row=3, column=0, columnspan=2, sticky="w", pady=(16, 0))
+        ttk.Button(boutons, text="Enregistrer" if produit else "Ajouter",
+                   style="Accent.TButton", command=enregistrer).pack(side=tk.LEFT)
         if produit:
-            tk.Button(boutons, text="Annuler", width=12,
-                      command=self.afficher_produits).pack(side=tk.LEFT, padx=5)
+            ttk.Button(boutons, text="Annuler",
+                       command=lambda: self.afficher_produits()).pack(side=tk.LEFT, padx=(8, 0))
 
-    # ----- Liste, recherche, modification, suppression -----
-    def afficher_produits(self):
-        self.effacer_contenu()
+    # ----- Liste, recherche, alertes, export -----
+    def afficher_produits(self, stock_bas=False):
+        entete = self.ouvrir_page("produits", "Liste des produits",
+                                  "Double-cliquez sur un produit pour le modifier.")
 
-        tk.Label(self.contenu, text="Liste des produits", font=("Helvetica", 18),
-                 bg=COULEUR_FOND, fg="white").pack(pady=10)
+        # Barre d'outils : recherche, filtre, seuil
+        outils = ttk.Frame(self.contenu)
+        outils.pack(fill=tk.X, pady=(0, 10))
 
-        # Recherche
-        barre = tk.Frame(self.contenu, bg=COULEUR_FOND)
-        barre.pack(fill=tk.X, padx=20)
-        tk.Label(barre, text="Rechercher :", bg=COULEUR_FOND, fg="white",
-                 font=("Helvetica", 12)).pack(side=tk.LEFT)
+        ttk.Label(outils, text="Rechercher").pack(side=tk.LEFT)
         recherche = tk.StringVar()
-        entree_recherche = tk.Entry(barre, textvariable=recherche, width=30,
-                                    font=("Helvetica", 12))
-        entree_recherche.pack(side=tk.LEFT, padx=5)
+        entree_recherche = ttk.Entry(outils, textvariable=recherche, width=24)
+        entree_recherche.pack(side=tk.LEFT, padx=(6, 16))
+
+        filtre_bas = tk.BooleanVar(value=stock_bas)
+        ttk.Checkbutton(outils, text="Stock bas uniquement",
+                        variable=filtre_bas).pack(side=tk.LEFT, padx=(0, 16))
+
+        ttk.Label(outils, text="Seuil d'alerte").pack(side=tk.LEFT)
+        seuil_var = tk.StringVar(value=str(self.base.lire_seuil()))
+        ttk.Spinbox(outils, from_=0, to=100000, width=6,
+                    textvariable=seuil_var).pack(side=tk.LEFT, padx=(6, 0))
 
         # Tableau
-        cadre = tk.Frame(self.contenu, bg=COULEUR_FOND)
-        cadre.pack(expand=True, fill=tk.BOTH, padx=20, pady=10)
-        colonnes = ("nom", "prix", "quantite")
-        tableau = ttk.Treeview(cadre, columns=colonnes, show="headings",
-                               selectmode="browse")
-        tableau.heading("nom", text="Nom")
-        tableau.heading("prix", text="Prix (FCFA)")
-        tableau.heading("quantite", text="Quantité")
-        tableau.column("nom", width=320)
-        tableau.column("prix", width=150, anchor="e")
-        tableau.column("quantite", width=120, anchor="center")
+        cadre = ttk.Frame(self.contenu)
+        cadre.pack(expand=True, fill=tk.BOTH)
+        colonnes = ("nom", "prix", "quantite", "statut")
+        tableau = ttk.Treeview(cadre, columns=colonnes, show="headings", selectmode="browse")
+        for col, texte, largeur, ancre in [
+            ("nom", "Nom", 300, "w"),
+            ("prix", "Prix (FCFA)", 140, "e"),
+            ("quantite", "Quantité", 100, "center"),
+            ("statut", "Statut", 120, "center"),
+        ]:
+            tableau.heading(col, text=texte, anchor=ancre)
+            tableau.column(col, width=largeur, anchor=ancre)
+        tableau.tag_configure("bas", background=COULEURS["ligne_bas"])
+        tableau.tag_configure("rupture", background=COULEURS["ligne_rupture"],
+                              foreground=COULEURS["danger"])
         defilement = ttk.Scrollbar(cadre, orient=tk.VERTICAL, command=tableau.yview)
         tableau.configure(yscrollcommand=defilement.set)
         tableau.pack(side=tk.LEFT, expand=True, fill=tk.BOTH)
         defilement.pack(side=tk.RIGHT, fill=tk.Y)
 
-        info = tk.Label(self.contenu, bg=COULEUR_FOND, fg="white",
-                        font=("Helvetica", 11))
-        info.pack()
+        # Bas de page : informations et actions
+        bas = ttk.Frame(self.contenu)
+        bas.pack(fill=tk.X, pady=(12, 0))
+        info = ttk.Label(bas, style="SousTitre.TLabel")
+        info.pack(side=tk.LEFT)
+
+        affiches = []  # produits visibles, réutilisés par l'export
 
         def remplir(*_args):
             tableau.delete(*tableau.get_children())
-            produits = self.base.lister(recherche.get())
+            seuil = self.base.lire_seuil()
+            produits = self.base.lister(recherche.get(), filtre_bas.get())
+            affiches[:] = produits
             for p in produits:
-                tableau.insert("", tk.END, iid=str(p["id"]),
-                               values=(p["nom"], formater_prix(p["prix"]), p["quantite"]))
+                etat = statut_stock(p["quantite"], seuil)
+                tag = {"Rupture": "rupture", "Stock bas": "bas"}.get(etat)
+                tableau.insert("", tk.END, iid=str(p["id"]), tags=(tag,) if tag else (),
+                               values=(p["nom"], formater_prix(p["prix"]), p["quantite"], etat))
+            nb_alertes = sum(1 for p in produits if p["quantite"] <= seuil)
             if produits:
-                info.config(text=f"{len(produits)} produit(s) affiché(s)")
-            elif recherche.get().strip():
-                info.config(text="Aucun produit ne correspond à la recherche.")
+                texte = f"{len(produits)} produit(s) affiché(s)"
+                if nb_alertes:
+                    texte += f", dont {nb_alertes} en stock bas"
+            elif recherche.get().strip() or filtre_bas.get():
+                texte = "Aucun produit ne correspond."
             else:
-                info.config(text="Aucun produit enregistré.")
+                texte = "Aucun produit enregistré."
+            info.config(text=texte)
+
+        def changer_seuil(*_args):
+            try:
+                seuil = int(seuil_var.get())
+            except ValueError:
+                return  # saisie en cours ou incorrecte : on garde l'ancien seuil
+            if seuil >= 0 and seuil != self.base.lire_seuil():
+                self.base.ecrire_seuil(seuil)
+                remplir()
 
         def produit_selectionne():
             selection = tableau.selection()
@@ -325,14 +558,37 @@ class Application:
                 remplir()
                 messagebox.showinfo("Succès", f"Produit '{nom}' supprimé.")
 
-        actions = tk.Frame(self.contenu, bg=COULEUR_FOND)
-        actions.pack(pady=(0, 10))
-        tk.Button(actions, text="Modifier", bg="orange", fg="white", width=15,
-                  command=modifier).pack(side=tk.LEFT, padx=5)
-        tk.Button(actions, text="Supprimer", bg="red", fg="white", width=15,
-                  command=supprimer).pack(side=tk.LEFT, padx=5)
+        def exporter():
+            if not affiches:
+                messagebox.showinfo("Export", "Aucun produit à exporter.")
+                return
+            chemin = filedialog.asksaveasfilename(
+                title="Exporter la liste en CSV",
+                defaultextension=".csv",
+                initialfile=f"produits_{date.today():%Y-%m-%d}.csv",
+                filetypes=[("Fichier CSV", "*.csv"), ("Tous les fichiers", "*.*")],
+            )
+            if not chemin:
+                return
+            try:
+                nombre = exporter_csv(chemin, affiches, self.base.lire_seuil())
+            except OSError as erreur:
+                messagebox.showerror("Export impossible",
+                                     f"Le fichier n'a pas pu être écrit.\n{erreur}")
+                return
+            messagebox.showinfo("Export réussi",
+                                f"{nombre} produit(s) exporté(s) dans :\n{chemin}")
+
+        ttk.Button(bas, text="Supprimer", style="Danger.TButton",
+                   command=supprimer).pack(side=tk.RIGHT)
+        ttk.Button(bas, text="Modifier", style="Accent.TButton",
+                   command=modifier).pack(side=tk.RIGHT, padx=(0, 8))
+        ttk.Button(entete, text="Exporter en CSV",
+                   command=exporter).place(relx=1.0, rely=0.0, anchor="ne")
 
         recherche.trace_add("write", remplir)
+        filtre_bas.trace_add("write", remplir)
+        seuil_var.trace_add("write", changer_seuil)
         tableau.bind("<Double-1>", modifier)
         remplir()
         entree_recherche.focus_set()

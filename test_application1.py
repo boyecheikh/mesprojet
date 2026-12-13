@@ -3,10 +3,14 @@
 Lancer avec :  python -m unittest test_application1.py
 """
 
+import csv
+import os
 import sqlite3
+import tempfile
 import unittest
 
-from application1 import BaseProduits, formater_prix, valider
+from application1 import (BaseProduits, SEUIL_PAR_DEFAUT, exporter_csv, formater_prix,
+                          statut_stock, valider)
 
 
 class TestBaseProduits(unittest.TestCase):
@@ -48,6 +52,47 @@ class TestBaseProduits(unittest.TestCase):
         self.base.ajouter("Riz", 15000, 10)
         with self.assertRaises(sqlite3.IntegrityError):
             self.base.ajouter("riz", 100, 1)
+
+
+    def test_seuil_par_defaut_puis_modifie(self):
+        self.assertEqual(self.base.lire_seuil(), SEUIL_PAR_DEFAUT)
+        self.base.ecrire_seuil(10)
+        self.base.ecrire_seuil(3)
+        self.assertEqual(self.base.lire_seuil(), 3)
+        with self.assertRaises(ValueError):
+            self.base.ecrire_seuil(-1)
+
+    def test_stock_bas_et_valeur(self):
+        self.base.ajouter("Riz", 15000, 10)
+        self.base.ajouter("Huile", 1200, 3)
+        self.base.ajouter("Sucre", 800, 0)
+        self.base.ecrire_seuil(5)
+        self.assertEqual([p["nom"] for p in self.base.produits_stock_bas()], ["Huile", "Sucre"])
+        self.assertEqual([p["nom"] for p in self.base.lister("hu", stock_bas_seulement=True)],
+                         ["Huile"])
+        self.assertEqual(self.base.valeur_stock(), 15000 * 10 + 1200 * 3)
+
+
+class TestAlertesEtExport(unittest.TestCase):
+    def test_statut_stock(self):
+        self.assertEqual(statut_stock(0, 5), "Rupture")
+        self.assertEqual(statut_stock(5, 5), "Stock bas")
+        self.assertEqual(statut_stock(6, 5), "OK")
+
+    def test_exporter_csv(self):
+        base = BaseProduits(":memory:")
+        base.ajouter("Huile", 1200.5, 3)
+        base.ajouter("Écran", 90000, 10)
+        with tempfile.TemporaryDirectory() as dossier:
+            chemin = os.path.join(dossier, "export.csv")
+            self.assertEqual(exporter_csv(chemin, base.lister(), 5), 2)
+            with open(chemin, encoding="utf-8-sig", newline="") as f:
+                lignes = list(csv.reader(f, delimiter=";"))
+        base.fermer()
+        self.assertEqual(lignes[0], ["Nom", "Prix (FCFA)", "Quantité",
+                                     "Valeur du stock (FCFA)", "Statut"])
+        self.assertEqual(lignes[1], ["Écran", "90000", "10", "900000", "OK"])
+        self.assertEqual(lignes[2], ["Huile", "1200,50", "3", "3601,50", "Stock bas"])
 
 
 class TestValidation(unittest.TestCase):
